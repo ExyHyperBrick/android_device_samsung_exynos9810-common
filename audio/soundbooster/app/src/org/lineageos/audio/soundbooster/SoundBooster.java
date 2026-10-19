@@ -149,6 +149,8 @@ final class SoundBooster {
         if (!alive) {
             ++mDiscoveryGeneration;
             mDiscoveryRunning = false;
+            // Server death invalidates the handle even if recovery supersedes this request.
+            mWorker.execute(this::releaseOnWorker);
         }
         if (alive && !mAvailable) start();
         requestApply();
@@ -384,7 +386,7 @@ final class SoundBooster {
             }
             current(generation);
         } catch (Superseded e) {
-            releaseOnWorker();
+            // The next worker request will reuse or release the current handle.
             return;
         } catch (RuntimeException e) {
             failed = true;
