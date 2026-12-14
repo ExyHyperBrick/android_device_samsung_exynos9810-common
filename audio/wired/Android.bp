@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: Apache-2.0
+cc_library_shared {
+    name: "audio.primary.exynos9810jack",
+    vendor: true,
+    relative_install_path: "hw",
+    srcs: [
+        "primary.c",
+        "stream.c",
+    ],
+    header_libs: ["libhardware_headers"],
+    shared_libs: [
+        "libaudioproxy",
+        "libcutils",
+        "libdl",
+        "liblog",
+    ],
+    cflags: [
+        "-Wall",
+        "-Werror",
+        "-Wno-unused-parameter",
+    ],
+}

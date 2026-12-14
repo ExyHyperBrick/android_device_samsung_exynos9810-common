@@ -49,6 +49,7 @@
 #include <sound/asound.h>
 
 #include "audio_proxy.h"
+#include "jack.h"
 #include "audio_proxy_interface.h"
 #include "audio_tables.h"
 #include "audio_definition.h"
@@ -88,6 +89,30 @@
 /******************************************************************************/
 
 static struct audio_proxy *instance = NULL;
+static pthread_mutex_t jack_lock = PTHREAD_MUTEX_INITIALIZER;
+static void revoke_jack_locked(void);
+
+/* Reserve before opening PCM, including streams opened before their route. */
+static void reserve_codec(struct audio_proxy_stream *stream)
+{
+    pthread_mutex_lock(&jack_lock);
+    revoke_jack_locked();
+    if (!stream->codec_reserved) {
+        stream->codec_reserved = true;
+        instance->regular_streams++;
+    }
+    pthread_mutex_unlock(&jack_lock);
+}
+
+static void release_codec(struct audio_proxy_stream *stream)
+{
+    pthread_mutex_lock(&jack_lock);
+    if (stream->codec_reserved) {
+        stream->codec_reserved = false;
+        instance->regular_streams--;
+    }
+    pthread_mutex_unlock(&jack_lock);
+}
 
 static struct audio_proxy* getInstance(void)
 {
@@ -2363,7 +2388,7 @@ int proxy_close_playback_stream(void *proxy_stream)
     struct audio_proxy_stream *apstream = (struct audio_proxy_stream *)proxy_stream;
     int ret = 0;
 
-    /* Close Noamrl PCM Device */
+    /* Close playback before making the codec available again. */
     if (apstream->stream_type == ASTREAM_PLAYBACK_COMPR_OFFLOAD) {
         if (apstream->compress) {
             compress_close(apstream->compress);
@@ -2378,6 +2403,7 @@ int proxy_close_playback_stream(void *proxy_stream)
         ALOGI("%s-%s: closed PCM Device", stream_table[apstream->stream_type], __func__);
     }
 
+    release_codec(apstream);
     return ret;
 }
 
@@ -2391,6 +2417,8 @@ int proxy_open_playback_stream(void *proxy_stream, int32_t min_size_frames, void
     unsigned int flags;
     int ret = 0;
     char pcm_path[MAX_PCM_PATH_LEN];
+
+    reserve_codec(apstream);
 
     /* Get PCM/Compress Device */
     sound_card = apstream->sound_card;
@@ -3084,6 +3112,7 @@ int proxy_close_capture_stream(void *proxy_stream)
     }
     ALOGI("%s-%s: closed PCM Device", stream_table[apstream->stream_type], __func__);
 
+    release_codec(apstream);
     return ret;
 }
 
@@ -3130,6 +3159,7 @@ int proxy_open_capture_stream(void *proxy_stream, int32_t min_size_frames, void 
     }
 #endif
 
+    reserve_codec(apstream);
     if (is_active_usage_APCall(aproxy) && apstream->pcmconfig.rate != 48000) {
         apstream->sound_card = PRIMARY_CAPTURE_CARD;
         apstream->sound_device = get_pcm_device_number(aproxy, apstream);
@@ -3766,7 +3796,7 @@ bool proxy_update_route(void *proxy, int ausage, int device)
     return true;
 }
 
-bool proxy_set_route(void *proxy, int ausage, int device, int modifier, bool set)
+static bool apply_route_locked(void *proxy, int ausage, int device, int modifier, bool set)
 {
     struct audio_proxy *aproxy = proxy;
 
@@ -3900,6 +3930,261 @@ bool proxy_set_route(void *proxy, int ausage, int device, int modifier, bool set
     return true;
 }
 
+
+bool proxy_set_route(void *proxy, int ausage, int device, int modifier, bool set)
+{
+    pthread_mutex_lock(&jack_lock);
+    revoke_jack_locked();
+    bool status = apply_route_locked(proxy, ausage, device, modifier, set);
+    pthread_mutex_unlock(&jack_lock);
+    return status;
+}
+
+/* The primary HAL and the jack adapter share this proxy. Hold jack_lock before
+ * mixer_update_lock, and never call up into the primary HAL with either held. */
+struct jack_pcm {
+    struct pcm_config config;
+    struct pcm *pcm;
+    audio_devices_t device;
+    int saved_rate;
+    int saved_width;
+    uint64_t frames;
+    float gain[2];
+    bool revoked;
+    int32_t samples[];
+};
+
+#define JACK_RATE "ABOX UAIF0 rate"
+#define JACK_WIDTH "ABOX UAIF0 width"
+
+static struct jack_pcm *jack_owner;
+
+static device_type jack_device(const struct jack_pcm *jack)
+{
+    return jack->device == AUDIO_DEVICE_OUT_WIRED_HEADSET ? DEVICE_HEADSET : DEVICE_HEADPHONE;
+}
+
+static void restore_jack_locked(struct jack_pcm *jack, struct mixer_ctl *rate,
+                                struct mixer_ctl *width)
+{
+    if (!rate || mixer_ctl_set_value(rate, 0, jack->saved_rate))
+        ALOGE("wired direct: failed to restore UAIF0 rate");
+    if (!width || mixer_ctl_set_value(width, 0, jack->saved_width))
+        ALOGE("wired direct: failed to restore UAIF0 width");
+}
+
+static void stop_jack_locked(struct jack_pcm *jack)
+{
+    if (!jack->pcm)
+        return;
+
+    pcm_close(jack->pcm);
+    jack->pcm = NULL;
+    pthread_rwlock_wrlock(&instance->mixer_update_lock);
+    restore_jack_locked(jack, mixer_get_ctl_by_name(instance->mixer, JACK_RATE),
+                        mixer_get_ctl_by_name(instance->mixer, JACK_WIDTH));
+    pthread_rwlock_unlock(&instance->mixer_update_lock);
+    apply_route_locked(instance, AUSAGE_MEDIA, jack_device(jack), MODIFIER_NONE, false);
+    ALOGI("wired direct: released UAIF0");
+}
+
+/* A preempted handle must never reacquire the jack behind the policy's back. */
+static void revoke_jack_locked(void)
+{
+    if (jack_owner) {
+        jack_owner->revoked = true;
+        stop_jack_locked(jack_owner);
+    }
+}
+
+static int start_jack_locked(struct jack_pcm *jack)
+{
+    if (!instance || jack->revoked || !(instance->connected_jacks & jack->device))
+        return -ENODEV;
+    if (instance->audio_mode != AUDIO_MODE_NORMAL || instance->call_state ||
+            instance->active_playback_device != DEVICE_NONE ||
+            instance->active_capture_device != DEVICE_NONE || instance->regular_streams)
+        return -EBUSY;
+
+    int bits = jack->config.format == PCM_FORMAT_S24_LE ? 24 : 32;
+    apply_route_locked(instance, AUSAGE_MEDIA, jack_device(jack), MODIFIER_NONE, true);
+    pthread_rwlock_wrlock(&instance->mixer_update_lock);
+    if (!instance->playback_route_refreshed ||
+            !instance->mixer || instance->active_playback_device != jack_device(jack))
+        goto fail;
+
+    struct mixer_ctl *rate = mixer_get_ctl_by_name(instance->mixer, JACK_RATE);
+    struct mixer_ctl *width = mixer_get_ctl_by_name(instance->mixer, JACK_WIDTH);
+    if (!rate || !width)
+        goto fail;
+
+    jack->saved_rate = mixer_ctl_get_value(rate, 0);
+    jack->saved_width = mixer_ctl_get_value(width, 0);
+    if (jack->saved_rate < 0 || jack->saved_width < 0)
+        goto fail;
+    if (mixer_ctl_set_value(rate, 0, jack->config.rate) ||
+            mixer_ctl_set_value(width, 0, bits))
+        goto restore;
+
+    struct pcm_config config = jack->config;
+    jack->pcm = pcm_open(PRIMARY_PLAYBACK_CARD, PRIMARY_PLAYBACK_DEVICE,
+                          PCM_OUT | PCM_MONOTONIC | PCM_NORESTART, &config);
+    if (!jack->pcm || !pcm_is_ready(jack->pcm)) {
+        ALOGE("wired direct: %s", jack->pcm ? pcm_get_error(jack->pcm) : "pcm_open failed");
+        goto close;
+    }
+    int fd = pcm_get_poll_fd(jack->pcm);
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0 || pcm_prepare(jack->pcm) < 0)
+        goto close;
+
+    pthread_rwlock_unlock(&instance->mixer_update_lock);
+    ALOGI("wired direct: claimed UAIF0 %u Hz %d-bit", config.rate, bits);
+    return 0;
+
+close:
+    if (jack->pcm)
+        pcm_close(jack->pcm);
+    jack->pcm = NULL;
+restore:
+    restore_jack_locked(jack, rate, width);
+fail:
+    pthread_rwlock_unlock(&instance->mixer_update_lock);
+    apply_route_locked(instance, AUSAGE_MEDIA, jack_device(jack), MODIFIER_NONE, false);
+    return -EIO;
+}
+
+/* Open during negotiation so policy can still choose the mixer on failure. */
+int jack_pcm_open(audio_devices_t device, const struct audio_config *config, struct jack_pcm **pcm,
+                  uint32_t *period, uint32_t *latency)
+{
+    const bool packed = config->format == AUDIO_FORMAT_PCM_24_BIT_PACKED &&
+            config->sample_rate == UHQA_MEDIA_SAMPLING_RATE;
+    const bool wide = config->format == AUDIO_FORMAT_PCM_32_BIT &&
+            config->sample_rate == SUHQA_MEDIA_SAMPLING_RATE;
+    if ((!packed && !wide) || config->channel_mask != AUDIO_CHANNEL_OUT_STEREO ||
+            (device != AUDIO_DEVICE_OUT_WIRED_HEADSET && device != AUDIO_DEVICE_OUT_WIRED_HEADPHONE))
+        return -EINVAL;
+
+    struct pcm_config hw = packed ? pcm_config_deep_playback_uhqa : pcm_config_deep_playback_suhqa;
+    struct jack_pcm *jack = calloc(1, sizeof(*jack) + hw.period_size * 2 * sizeof(int32_t));
+    if (!jack)
+        return -ENOMEM;
+
+    jack->device = device;
+    jack->config = hw;
+    jack->config.avail_min = hw.period_size;
+    jack->config.start_threshold = hw.period_size;
+    jack->config.stop_threshold = 0; /* Stop on underrun at the actual ALSA buffer size. */
+    /* Start muted. AudioFlinger supplies the two gains before playback. */
+    pthread_mutex_lock(&jack_lock);
+    int ret = jack_owner ? -EBUSY : start_jack_locked(jack);
+    if (!ret) {
+        jack_owner = jack;
+        *pcm = jack;
+        *period = hw.period_size;
+        *latency = pcm_get_buffer_size(jack->pcm) * 1000 / hw.rate;
+    }
+    pthread_mutex_unlock(&jack_lock);
+    if (ret) {
+        ALOGI("wired direct: %u Hz unavailable (%d)", hw.rate, ret);
+        free(jack);
+    }
+    return ret;
+}
+
+void jack_pcm_standby(struct jack_pcm *jack)
+{
+    pthread_mutex_lock(&jack_lock);
+    stop_jack_locked(jack);
+    pthread_mutex_unlock(&jack_lock);
+}
+
+void jack_pcm_close(struct jack_pcm *jack)
+{
+    pthread_mutex_lock(&jack_lock);
+    stop_jack_locked(jack);
+    if (jack_owner == jack)
+        jack_owner = NULL;
+    pthread_mutex_unlock(&jack_lock);
+    free(jack);
+}
+
+static float jack_gain(float gain)
+{
+    return gain > 0.0f ? (gain < 1.0f ? gain : 1.0f) : 0.0f;
+}
+
+void jack_pcm_set_volume(struct jack_pcm *jack, float left, float right)
+{
+    pthread_mutex_lock(&jack_lock);
+    jack->gain[0] = jack_gain(left);
+    jack->gain[1] = jack_gain(right);
+    pthread_mutex_unlock(&jack_lock);
+}
+
+static ssize_t write_jack_locked(struct jack_pcm *jack, const uint8_t *input, size_t bytes)
+{
+    const size_t width = jack->config.format == PCM_FORMAT_S24_LE ? 3 : 4;
+    if (bytes % (2 * width) || !input)
+        return -EINVAL;
+    size_t frames = bytes / (2 * width);
+    if (frames > jack->config.period_size)
+        frames = jack->config.period_size;
+    for (size_t i = 0; i < frames * 2; ++i, input += width) {
+        int32_t value;
+        if (width == 3) {
+            /* ALSA S24_LE carries the signed 24-bit sample in a 32-bit word. */
+            int32_t bits = input[0] | (input[1] << 8) | (input[2] << 16);
+            value = (bits ^ 0x800000) - 0x800000;
+        } else {
+            memcpy(&value, input, sizeof(value));
+        }
+        jack->samples[i] = (int32_t)(value * (double)jack->gain[i % 2]);
+    }
+
+    /* Bound blocking while the codec is shared. pcm_write loses short counts. */
+    int ready = pcm_wait(jack->pcm, 50);
+    if (ready <= 0)
+        return ready < 0 ? ready : -ETIMEDOUT;
+    struct snd_xferi transfer = { .buf = jack->samples, .frames = frames };
+    if (pcm_ioctl(jack->pcm, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &transfer) < 0)
+        return errno == EAGAIN ? 0 : -errno;
+    if (transfer.result < 0 || (size_t)transfer.result > frames)
+        return -EIO;
+    jack->frames += transfer.result;
+    return transfer.result * 2 * width;
+}
+
+ssize_t jack_pcm_write(struct jack_pcm *jack, const void *buffer, size_t bytes)
+{
+    if (!bytes)
+        return 0;
+    pthread_mutex_lock(&jack_lock);
+    ssize_t ret = jack->pcm ? 0 : start_jack_locked(jack);
+    if (!ret)
+        ret = write_jack_locked(jack, buffer, bytes);
+    if (ret < 0)
+        stop_jack_locked(jack);
+    pthread_mutex_unlock(&jack_lock);
+    return ret;
+}
+
+int jack_pcm_position(struct jack_pcm *jack, uint64_t *frames, struct timespec *timestamp)
+{
+    unsigned int avail;
+    int status = -ENODATA;
+    pthread_mutex_lock(&jack_lock);
+    if (jack->pcm && pcm_get_htimestamp(jack->pcm, &avail, timestamp) == 0) {
+        unsigned int size = pcm_get_buffer_size(jack->pcm);
+        if (avail <= size && size - avail <= jack->frames) {
+            *frames = jack->frames - (size - avail);
+            status = 0;
+        }
+    }
+    pthread_mutex_unlock(&jack_lock);
+    return status;
+}
 
 /*
  *  Proxy Voice Call Control
@@ -4098,7 +4383,11 @@ void proxy_set_audiomode(void *proxy, int audiomode)
         return;
     }
 
-    aproxy->audio_mode = val; // set audio mode
+    pthread_mutex_lock(&jack_lock);
+    if (val != AUDIO_MODE_NORMAL)
+        revoke_jack_locked();
+    aproxy->audio_mode = val;
+    pthread_mutex_unlock(&jack_lock);
 
     pthread_rwlock_rdlock(&aproxy->mixer_update_lock);
 
@@ -4267,13 +4556,11 @@ void proxy_call_status(void *proxy, int status)
 {
     struct audio_proxy *aproxy = (struct audio_proxy *)proxy;
 
-    /* status : TRUE means call starting
-        FALSE means call stopped
-    */
+    pthread_mutex_lock(&jack_lock);
     if (status)
-        aproxy->call_state = true;
-    else
-        aproxy->call_state = false;
+        revoke_jack_locked();
+    aproxy->call_state = status != 0;
+    pthread_mutex_unlock(&jack_lock);
 
 #ifdef SUPPORT_STHAL_INTERFACE
     /* Send call status notification to STHAL */
@@ -4298,6 +4585,11 @@ int proxy_set_parameters(void *proxy, void *parameters)
 
     ret = str_parms_get_int(parms, AUDIO_PARAMETER_DEVICE_CONNECT, &val);
     if (ret >= 0) {
+        if (val == AUDIO_DEVICE_OUT_WIRED_HEADPHONE || val == AUDIO_DEVICE_OUT_WIRED_HEADSET) {
+            pthread_mutex_lock(&jack_lock);
+            aproxy->connected_jacks |= val;
+            pthread_mutex_unlock(&jack_lock);
+        }
         if ((audio_devices_t)val == AUDIO_DEVICE_IN_WIRED_HEADSET) {
             ALOGD("proxy-%s: Headset Device connected 0x%x", __func__, val);
 #ifdef SUPPORT_STHAL_INTERFACE
@@ -4318,6 +4610,13 @@ int proxy_set_parameters(void *proxy, void *parameters)
 
     ret = str_parms_get_int(parms, AUDIO_PARAMETER_DEVICE_DISCONNECT, &val);
     if (ret >= 0) {
+        if (val == AUDIO_DEVICE_OUT_WIRED_HEADPHONE || val == AUDIO_DEVICE_OUT_WIRED_HEADSET) {
+            pthread_mutex_lock(&jack_lock);
+            aproxy->connected_jacks &= ~val;
+            if (jack_owner && jack_owner->device == (audio_devices_t)val)
+                revoke_jack_locked();
+            pthread_mutex_unlock(&jack_lock);
+        }
         if ((audio_devices_t)val == AUDIO_DEVICE_IN_WIRED_HEADSET) {
             ALOGD("proxy-%s: Headset Device disconnected 0x%x", __func__, val);
 #ifdef SUPPORT_STHAL_INTERFACE

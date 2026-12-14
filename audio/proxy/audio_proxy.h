@@ -95,6 +95,7 @@ struct audio_proxy_stream
 #endif
 #endif
 
+    bool   codec_reserved;
     bool   need_update_pcm_config;
     bool   skip_ch_convert;
     int    cpcall_rec_skipcnt;
@@ -110,6 +111,9 @@ struct audio_proxy
     // Mixer Update Thread
     pthread_rwlock_t mixer_update_lock;
     pthread_t        mixer_update_thread;
+
+    audio_devices_t connected_jacks;
+    unsigned int regular_streams;
 
     audio_usage   active_playback_ausage;
     device_type   active_playback_device;
