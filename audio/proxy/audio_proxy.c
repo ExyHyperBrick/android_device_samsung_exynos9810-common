@@ -50,6 +50,7 @@
 
 #include "audio_proxy.h"
 #include "jack.h"
+#include "JackEqualizer.h"
 #include "audio_proxy_interface.h"
 #include "audio_tables.h"
 #include "audio_definition.h"
@@ -3949,6 +3950,7 @@ bool proxy_set_route(void *proxy, int ausage, int device, int modifier, bool set
 struct jack_pcm {
     struct pcm_config config;
     struct pcm *pcm;
+    struct jack_eq *eq;
     audio_devices_t device;
     int saved_rate;
     int saved_width;
@@ -3990,7 +3992,8 @@ static void stop_jack_locked(struct jack_pcm *jack)
                         mixer_get_ctl_by_name(instance->mixer, JACK_WIDTH));
     pthread_rwlock_unlock(&instance->mixer_update_lock);
     apply_route_locked(instance, AUSAGE_MEDIA, jack_device(jack), MODIFIER_NONE, false);
-    ALOGI("wired direct: released UAIF0");
+    const uint64_t filtered = jack_eq_reset(jack->eq);
+    ALOGI("wired direct: released UAIF0, EQ frames=%llu", (unsigned long long)filtered);
 }
 
 /* A preempted handle must never reacquire the jack behind the policy's back. */
@@ -4077,6 +4080,11 @@ int jack_pcm_open(audio_devices_t device, const struct audio_config *config, str
     if (!jack)
         return -ENOMEM;
 
+    jack->eq = jack_eq_create(hw.rate);
+    if (!jack->eq) {
+        free(jack);
+        return -ENOMEM;
+    }
     jack->device = device;
     jack->config = hw;
     jack->config.avail_min = hw.period_size;
@@ -4094,6 +4102,7 @@ int jack_pcm_open(audio_devices_t device, const struct audio_config *config, str
     pthread_mutex_unlock(&jack_lock);
     if (ret) {
         ALOGI("wired direct: %u Hz unavailable (%d)", hw.rate, ret);
+        jack_eq_destroy(jack->eq);
         free(jack);
     }
     return ret;
@@ -4140,6 +4149,7 @@ void jack_pcm_close(struct jack_pcm *jack)
     if (jack_owner == jack)
         jack_owner = NULL;
     pthread_mutex_unlock(&jack_lock);
+    jack_eq_destroy(jack->eq);
     free(jack);
 }
 
@@ -4164,17 +4174,7 @@ static ssize_t write_jack_locked(struct jack_pcm *jack, const uint8_t *input, si
     size_t frames = bytes / (2 * width);
     if (frames > jack->config.period_size)
         frames = jack->config.period_size;
-    for (size_t i = 0; i < frames * 2; ++i, input += width) {
-        int32_t value;
-        if (width == 3) {
-            /* ALSA S24_LE carries the signed 24-bit sample in a 32-bit word. */
-            int32_t bits = input[0] | (input[1] << 8) | (input[2] << 16);
-            value = (bits ^ 0x800000) - 0x800000;
-        } else {
-            memcpy(&value, input, sizeof(value));
-        }
-        jack->samples[i] = (int32_t)(value * (double)jack->gain[i % 2]);
-    }
+    jack_eq_render(jack->eq, input, jack->samples, frames, jack->gain);
 
     /* Bound blocking while the codec is shared. pcm_write loses short counts. */
     int ready = pcm_wait(jack->pcm, 50);
@@ -4185,6 +4185,7 @@ static ssize_t write_jack_locked(struct jack_pcm *jack, const uint8_t *input, si
         return errno == EAGAIN ? 0 : -errno;
     if (transfer.result < 0 || (size_t)transfer.result > frames)
         return -EIO;
+    jack_eq_commit(jack->eq, input, transfer.result);
     jack->frames += transfer.result;
     return transfer.result * 2 * width;
 }

@@ -15,6 +15,7 @@
 #include <hardware/audio_effect.h>
 #include <system/audio.h>
 
+#include "JackEqualizer.h"
 #include "OutputEqualizerFilters.h"
 
 namespace {
@@ -112,6 +113,7 @@ int configure(OutputEqualizerEffect* effect, const effect_config_t& config) {
     return 0;
 }
 int initialize(OutputEqualizerEffect* effect) {
+    clearJackProfile(effect);
     effect->state = State::Initialized;
     effect->device = AUDIO_DEVICE_NONE;
     effect->audioMode = AUDIO_MODE_NORMAL;
@@ -177,6 +179,11 @@ int setParameter(OutputEqualizerEffect* effect, uint32_t size, const void* data)
     if (settings.enabled != 0 && settings.enabled != 1) return -EINVAL;
     for (const int gain : settings.gains) {
         if (gain < -kGainLimitDb || gain > kGainLimitDb) return -EINVAL;
+    }
+    // The mixer can be asleep throughout direct playback. Its ENABLE command
+    // may arrive later, so publish the validated global jack profile now.
+    if (effect->session == AUDIO_SESSION_OUTPUT_MIX && profile == kHeadphones) {
+        publishJackProfile(effect, settings);
     }
     const auto& current = effect->profiles[profile];
     if (current.enabled == settings.enabled && current.gains == settings.gains) return 0;
@@ -248,12 +255,16 @@ int command(effect_handle_t self, uint32_t code, uint32_t size, void* data,
             if (size != 0 || !validReply(replySize, replyData, sizeof(int32_t))) return -EINVAL;
             if (effect->state == State::Active) return statusReply(replySize, replyData, -ENOSYS);
             effect->state = State::Active;
+            if (effect->session == AUDIO_SESSION_OUTPUT_MIX) {
+                publishJackProfile(effect, effect->profiles[kHeadphones]);
+            }
             effect->refresh();
             return statusReply(replySize, replyData, 0);
         case EFFECT_CMD_DISABLE:
             if (size != 0 || !validReply(replySize, replyData, sizeof(int32_t))) return -EINVAL;
             if (effect->state != State::Active) return statusReply(replySize, replyData, -ENOSYS);
             effect->state = State::Draining;
+            clearJackProfile(effect);
             effect->refresh();
             return statusReply(replySize, replyData, 0);
         case EFFECT_CMD_SET_PARAM:
@@ -315,7 +326,9 @@ int create(const effect_uuid_t* uuid, int32_t session, int32_t /* io */, effect_
 }
 int release(effect_handle_t handle) {
     if (handle == nullptr) return -EINVAL;
-    delete reinterpret_cast<OutputEqualizerEffect*>(handle);
+    auto* effect = reinterpret_cast<OutputEqualizerEffect*>(handle);
+    clearJackProfile(effect);
+    delete effect;
     return 0;
 }
 int libraryDescriptor(const effect_uuid_t* uuid, effect_descriptor_t* result) {

@@ -7,6 +7,27 @@ cc_library_shared {
     relative_install_path: "soundfx",
     compile_multilib: "32",
     srcs: ["OutputEqualizerEffect.cpp"],
-    header_libs: ["libhardware_headers", "libaudio_system_headers"],
-    cflags: ["-Wall", "-Wextra", "-Werror"],
+    shared_libs: ["libexynos9810_jack_eq"],
+    header_libs: [
+        "libhardware_headers",
+        "libaudio_system_headers",
+    ],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+}
+
+// Keep the profile in a single library shared by both legacy HAL implementations.
+cc_library_shared {
+    name: "libexynos9810_jack_eq",
+    vendor: true,
+    srcs: ["JackEqualizer.cpp"],
+    export_include_dirs: ["."],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
 }

@@ -73,6 +73,7 @@ cc_library_shared {
 
     header_libs: ["libhardware_headers"],
     shared_libs: [
+        "libexynos9810_jack_eq",
         "liblog",
         "libcutils",
         "libtinyalsa",
