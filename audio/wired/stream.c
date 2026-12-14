@@ -13,7 +13,6 @@
 struct jack_stream {
     struct audio_stream_out out;
     struct jack_pcm *pcm;
-    audio_devices_t device;
     uint32_t rate;
     audio_format_t format;
     uint32_t period;
@@ -27,7 +26,6 @@ static const struct jack_stream *jack(const void *stream)
 
 static uint32_t rate(const struct audio_stream *s) { return jack(s)->rate; }
 static audio_format_t format(const struct audio_stream *s) { return jack(s)->format; }
-static audio_devices_t device(const struct audio_stream *s) { return jack(s)->device; }
 static uint32_t latency(const struct audio_stream_out *s) { return jack(s)->latency; }
 static audio_channel_mask_t channels(const struct audio_stream *s) { return AUDIO_CHANNEL_OUT_STEREO; }
 static int set_rate(struct audio_stream *s, uint32_t value) { return -ENOSYS; }
@@ -46,12 +44,14 @@ static int standby(struct audio_stream *s)
     return 0;
 }
 
+static audio_devices_t device(const struct audio_stream *s)
+{
+    return jack_pcm_get_device(jack(s)->pcm);
+}
+
 static int set_device(struct audio_stream *s, audio_devices_t target)
 {
-    if (device(s) == target)
-        return 0;
-    standby(s);
-    return target == AUDIO_DEVICE_NONE ? 0 : -EINVAL;
+    return jack_pcm_set_device(jack(s)->pcm, target);
 }
 
 static int set_parameters(struct audio_stream *s, const char *kv)
@@ -135,7 +135,6 @@ int jack_stream_open(audio_devices_t target, const struct audio_config *config,
         free(s);
         return status;
     }
-    s->device = target;
     s->rate = config->sample_rate;
     s->format = config->format;
     s->out = (struct audio_stream_out) {

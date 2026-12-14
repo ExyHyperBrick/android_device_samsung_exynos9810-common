@@ -3955,6 +3955,7 @@ struct jack_pcm {
     uint64_t frames;
     float gain[2];
     bool revoked;
+    bool detached;
     int32_t samples[];
 };
 
@@ -4003,7 +4004,8 @@ static void revoke_jack_locked(void)
 
 static int start_jack_locked(struct jack_pcm *jack)
 {
-    if (!instance || jack->revoked || !(instance->connected_jacks & jack->device))
+    if (!instance || jack->revoked || jack->detached ||
+            !(instance->connected_jacks & jack->device))
         return -ENODEV;
     if (instance->audio_mode != AUDIO_MODE_NORMAL || instance->call_state ||
             instance->active_playback_device != DEVICE_NONE ||
@@ -4095,6 +4097,33 @@ int jack_pcm_open(audio_devices_t device, const struct audio_config *config, str
         free(jack);
     }
     return ret;
+}
+
+audio_devices_t jack_pcm_get_device(const struct jack_pcm *jack)
+{
+    pthread_mutex_lock(&jack_lock);
+    audio_devices_t device = jack->detached || jack->revoked ? AUDIO_DEVICE_NONE : jack->device;
+    pthread_mutex_unlock(&jack_lock);
+    return device;
+}
+
+int jack_pcm_set_device(struct jack_pcm *jack, audio_devices_t target)
+{
+    int status = 0;
+    pthread_mutex_lock(&jack_lock);
+    /* Legacy patch release sends routing=0. Only an explicit route can resume it. */
+    if (target != jack->device) {
+        jack->detached = true;
+        stop_jack_locked(jack);
+        if (target != AUDIO_DEVICE_NONE)
+            status = -EINVAL;
+    } else if (jack->revoked) {
+        status = -ENODEV;
+    } else {
+        jack->detached = false;
+    }
+    pthread_mutex_unlock(&jack_lock);
+    return status;
 }
 
 void jack_pcm_standby(struct jack_pcm *jack)
