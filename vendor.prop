@@ -79,4 +79,4 @@ ro.vendor.winupdate=1
 
 # SoC
 ro.soc.manufacturer=Samsung
-ro.soc.model "Exynos 9810"
+ro.soc.model=Exynos 9810
