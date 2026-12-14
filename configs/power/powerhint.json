@@ -91,12 +91,6 @@
         },
         {
             "PowerHint": "EXPENSIVE_RENDERING",
-            "Node": "GPUMaxFreq",
-            "Duration": 0,
-            "Value": "572000"
-        },
-        {
-            "PowerHint": "EXPENSIVE_RENDERING",
             "Node": "CPULittleClusterMinFreq",
             "Duration": 0,
             "Value": "1950000"
