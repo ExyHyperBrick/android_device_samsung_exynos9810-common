@@ -15,7 +15,7 @@
 #include <hardware/audio_effect.h>
 #include <system/audio.h>
 
-#include "OutputEqualizerInterface.h"
+#include "OutputEqualizerFilters.h"
 
 namespace {
 using namespace output_equalizer;
@@ -31,101 +31,6 @@ constexpr effect_descriptor_t kDescriptor = {
 };
 constexpr uint32_t kRequiredConfig = EFFECT_CONFIG_SMP_RATE | EFFECT_CONFIG_CHANNELS |
                                      EFFECT_CONFIG_FORMAT | EFFECT_CONFIG_ACC_MODE;
-constexpr double kPi = 3.14159265358979323846;
-constexpr double kQ = 1.0;
-
-struct Coefficients {
-    double b0 = 1.0, b1 = 0.0, b2 = 0.0, a1 = 0.0, a2 = 0.0;
-    bool operator==(const Coefficients& other) const {
-        return b0 == other.b0 && b1 == other.b1 && b2 == other.b2 &&
-               a1 == other.a1 && a2 == other.a2;
-    }
-};
-struct FilterSettings {
-    std::array<Coefficients, kBandCount> bands{};
-    double preamp = 1.0;
-    bool flat = true;
-    bool operator==(const FilterSettings& other) const {
-        return bands == other.bands && preamp == other.preamp && flat == other.flat;
-    }
-};
-struct FilterState { double z1 = 0.0, z2 = 0.0; };
-struct FilterChain {
-    FilterSettings settings{};
-    std::array<std::array<FilterState, kBandCount>, 2> channels{};
-
-    double process(double input, size_t channel) {
-        if (settings.flat) return input;
-        double sample = input * settings.preamp;
-        for (size_t i = 0; i < kBandCount; ++i) {
-            const auto& c = settings.bands[i];
-            auto& state = channels[channel][i];
-            const double output = c.b0 * sample + state.z1;
-            state.z1 = c.b1 * sample - c.a1 * output + state.z2;
-            state.z2 = c.b2 * sample - c.a2 * output;
-            // Flush the inaudible tail to avoid denormal arithmetic on ARM.
-            if (std::abs(state.z1) < 1.0e-30) state.z1 = 0.0;
-            if (std::abs(state.z2) < 1.0e-30) state.z2 = 0.0;
-            sample = output;
-        }
-        return sample;
-    }
-};
-
-double responseGain(const FilterSettings& settings, double omega) {
-    const double cosine = std::cos(omega), sine = std::sin(omega);
-    const double cosine2 = std::cos(2 * omega), sine2 = std::sin(2 * omega);
-    double power = 1.0;
-    for (const auto& c : settings.bands) {
-        const double nr = c.b0 + c.b1 * cosine + c.b2 * cosine2;
-        const double ni = c.b1 * sine + c.b2 * sine2;
-        const double dr = 1.0 + c.a1 * cosine + c.a2 * cosine2;
-        const double di = c.a1 * sine + c.a2 * sine2;
-        power *= (nr * nr + ni * ni) / (dr * dr + di * di);
-    }
-    return std::sqrt(power);
-}
-double headroom(const FilterSettings& settings, uint32_t sampleRate) {
-    double peak = 1.0;
-    const double nyquist = sampleRate / 2.0;
-    constexpr int kGridPoints = 256;
-    for (int i = 0; i <= kGridPoints; ++i) {
-        const double fraction = static_cast<double>(i) / kGridPoints;
-        peak = std::max(peak, responseGain(settings, kPi * fraction));
-        const double frequency = 10.0 * std::pow(nyquist / 10.0, fraction);
-        peak = std::max(peak, responseGain(settings, 2 * kPi * frequency / sampleRate));
-    }
-    for (int32_t frequency : kFrequenciesHz) {
-        if (frequency < nyquist) {
-            peak = std::max(peak, responseGain(settings, 2 * kPi * frequency / sampleRate));
-        }
-    }
-    // One dB beyond the estimated response reduces inter-grid and transient overshoot.
-    return std::pow(10.0, -1.0 / 20.0) / peak;
-}
-FilterSettings makeFilters(const ProfileSettings& profile, uint32_t sampleRate) {
-    FilterSettings result;
-    if (profile.enabled == 0) return result;
-    bool positiveGain = false;
-    for (size_t i = 0; i < kBandCount; ++i) {
-        const int gain = profile.gains[i];
-        const double frequency = kFrequenciesHz[i];
-        if (gain == 0 || frequency >= sampleRate / 2.0) continue;
-        result.flat = false;
-        positiveGain |= gain > 0;
-        // RBJ peaking-EQ coefficients; unavailable bands remain unity.
-        const double amplitude = std::pow(10.0, gain / 40.0);
-        const double omega = 2.0 * kPi * frequency / sampleRate;
-        const double alpha = std::sin(omega) / (2.0 * kQ);
-        const double cosine = std::cos(omega);
-        const double a0 = 1.0 + alpha / amplitude;
-        result.bands[i] = {(1.0 + alpha * amplitude) / a0, -2.0 * cosine / a0,
-                          (1.0 - alpha * amplitude) / a0, -2.0 * cosine / a0,
-                          (1.0 - alpha / amplitude) / a0};
-    }
-    if (positiveGain) result.preamp = headroom(result, sampleRate);
-    return result;
-}
 
 enum class State { Initialized, Active, Draining };
 struct OutputEqualizerEffect {
@@ -137,11 +42,7 @@ struct OutputEqualizerEffect {
     uint32_t device = AUDIO_DEVICE_NONE;
     uint32_t audioMode = AUDIO_MODE_NORMAL;
     std::array<ProfileSettings, kProfileCount> profiles{};
-    std::array<FilterChain, 2> chains{};
-    FilterSettings desired{};
-    size_t current = 0;
-    uint32_t transitionFrames = 960;
-    uint32_t fadeRemaining = 0;
+    FilterBank filters;
 
     int32_t profile() const {
         if (audioMode != AUDIO_MODE_NORMAL) return -1;
@@ -167,30 +68,10 @@ struct OutputEqualizerEffect {
     size_t sampleSize() const {
         return config.inputCfg.format == AUDIO_FORMAT_PCM_FLOAT ? sizeof(float) : sizeof(int16_t);
     }
-    void clear() {
-        chains = {};
-        desired = {};
-        current = 0;
-        fadeRemaining = 0;
-    }
     void refresh() {
         const int32_t selected = profile();
-        desired = state == State::Active && selected >= 0
+        filters.desired = state == State::Active && selected >= 0
             ? makeFilters(profiles[selected], config.inputCfg.samplingRate) : FilterSettings{};
-    }
-    void beginTransition() {
-        if (fadeRemaining != 0 || chains[current].settings == desired) return;
-        chains[1 - current] = {};
-        chains[1 - current].settings = desired;
-        fadeRemaining = transitionFrames;
-    }
-    double sample(double input, size_t channel) {
-        if (!std::isfinite(input)) input = 0.0;
-        const double oldSample = chains[current].process(input, channel);
-        if (fadeRemaining == 0) return oldSample;
-        const double newSample = chains[1 - current].process(input, channel);
-        const double mix = (transitionFrames - fadeRemaining + 1.0) / transitionFrames;
-        return oldSample + (newSample - oldSample) * mix;
     }
 };
 static_assert(offsetof(OutputEqualizerEffect, interface) == 0);
@@ -225,8 +106,8 @@ int configure(OutputEqualizerEffect* effect, const effect_config_t& config) {
          out.accessMode != EFFECT_BUFFER_ACCESS_ACCUMULATE)) return -EINVAL;
     effect->config = config;
     effect->configured = true;
-    effect->transitionFrames = std::clamp(in.samplingRate / 50, 160u, 4096u);
-    effect->clear();
+    effect->filters.transitionFrames = std::clamp(in.samplingRate / 50, 160u, 4096u);
+    effect->filters.clear();
     effect->refresh();
     return 0;
 }
@@ -257,12 +138,12 @@ int process(effect_handle_t self, audio_buffer_t* input, audio_buffer_t* output)
     const bool floating = effect->config.inputCfg.format == AUDIO_FORMAT_PCM_FLOAT;
     const bool accumulate = effect->config.outputCfg.accessMode == EFFECT_BUFFER_ACCESS_ACCUMULATE;
     for (size_t frame = 0; frame < input->frameCount; ++frame) {
-        effect->beginTransition();
+        effect->filters.beginTransition();
         for (size_t channel = 0; channel < channels; ++channel) {
             const size_t index = frame * channels + channel;
             const double source = floating ? static_cast<const float*>(input->raw)[index]
                 : static_cast<const int16_t*>(input->raw)[index] / 32768.0;
-            const double sample = effect->sample(source, channel);
+            const double sample = effect->filters.sample(source, channel);
             if (floating) {
                 auto* destination = static_cast<float*>(output->raw);
                 destination[index] = accumulate ? destination[index] + sample : sample;
@@ -274,12 +155,9 @@ int process(effect_handle_t self, audio_buffer_t* input, audio_buffer_t* output)
                     std::clamp(std::round(value), -32768.0, 32767.0));
             }
         }
-        if (effect->fadeRemaining != 0 && --effect->fadeRemaining == 0) {
-            effect->current = 1 - effect->current;
-        }
+        effect->filters.advance();
     }
-    if (effect->state == State::Draining && effect->fadeRemaining == 0 &&
-        effect->chains[effect->current].settings == effect->desired) {
+    if (effect->state == State::Draining && effect->filters.settled()) {
         effect->state = State::Initialized;
     }
     return 0;
@@ -363,7 +241,7 @@ int command(effect_handle_t self, uint32_t code, uint32_t size, void* data,
             return 0;
         case EFFECT_CMD_RESET:
             if (size != 0) return -EINVAL;
-            effect->clear();
+            effect->filters.clear();
             effect->refresh();
             return 0;
         case EFFECT_CMD_ENABLE:
@@ -389,7 +267,7 @@ int command(effect_handle_t self, uint32_t code, uint32_t size, void* data,
             if (device == effect->device) return 0;
             const int32_t previousProfile = effect->profile();
             effect->device = device;
-            if (effect->profile() < 0) effect->clear();
+            if (effect->profile() < 0) effect->filters.clear();
             if (effect->profile() != previousProfile) effect->refresh();
             return 0;
         }
@@ -399,7 +277,7 @@ int command(effect_handle_t self, uint32_t code, uint32_t size, void* data,
             if (mode >= AUDIO_MODE_CNT) return -EINVAL;
             if (mode == effect->audioMode) return 0;
             effect->audioMode = mode;
-            if (mode != AUDIO_MODE_NORMAL) effect->clear();
+            if (mode != AUDIO_MODE_NORMAL) effect->filters.clear();
             effect->refresh();
             return 0;
         }
