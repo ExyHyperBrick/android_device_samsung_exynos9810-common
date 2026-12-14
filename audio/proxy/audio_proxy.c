@@ -49,6 +49,7 @@
 #include <sound/asound.h>
 
 #include "audio_proxy.h"
+#include "audio_mixers.h"
 #include "jack.h"
 #include "JackEqualizer.h"
 #include "audio_proxy_interface.h"
@@ -56,6 +57,9 @@
 #include "audio_definition.h"
 #include "audio_board_info.h"
 
+
+#define JACK_RATE "ABOX UAIF0 rate"
+#define JACK_WIDTH "ABOX UAIF0 width"
 
 /* Vendor Property Definitions */
 #define NUM_EARPIECE_DEFAULT    "1"
@@ -761,7 +765,7 @@ err_open:
 void proxy_set_mixercontrol(struct audio_proxy *aproxy, erap_trigger type, int value)
 {
     struct mixer_ctl *ctrl = NULL;
-    char mixer_name[MAX_MIXER_NAME_LEN];
+    char mixer_name[MAX_MIXER_NAME_LEN] = "unknown";
     int ret = 0, val = value;
 
     pthread_rwlock_rdlock(&aproxy->mixer_update_lock);
@@ -781,7 +785,7 @@ void proxy_set_mixercontrol(struct audio_proxy *aproxy, erap_trigger type, int v
         else
             ALOGI("proxy-%s: set Mixer Control(%s) to %d", __func__, mixer_name, val);
     } else {
-        ALOGE("proxy-%s: cannot find Mixer Control", __func__);
+        ALOGE("proxy-%s: cannot find Mixer Control(%s)", __func__, mixer_name);
     }
 
     pthread_rwlock_unlock(&aproxy->mixer_update_lock);
@@ -3738,6 +3742,57 @@ bool proxy_init_route(void *proxy, char *path)
     return ret;
 }
 
+static bool has_ap_call_controls(struct mixer *mixer)
+{
+    return mixer_get_ctl_by_name(mixer, ABOX_MUTE_CONTROL_NAME) &&
+           mixer_get_ctl_by_name(mixer, ABOX_APCALLBUFFTYPE_CONTROL_NAME) &&
+           mixer_get_ctl_by_name(mixer, ABOX_APCALL_SPEECH_PARAM_CONTROL_NAME);
+}
+
+/* Tinyalsa enumerates control names at open. The XML route owns a separate
+ * mixer, so rebuilding it cannot discover late ABOX controls for direct I/O.
+ * Caller holds mixer_update_lock for writing.
+ */
+static void refresh_abox_mixer_locked(struct audio_proxy *aproxy)
+{
+    struct mixer *old = aproxy->mixer;
+    struct mixer *fresh;
+
+    /* An offload effect can retain the original handle. */
+    if (!old || aproxy->offload_effect_lib_update)
+        return;
+
+    if (has_ap_call_controls(old)) {
+        ALOGI("ABOX refresh: direct mixer already has call controls");
+        return;
+    }
+
+    fresh = mixer_open(MIXER_CARD0);
+    if (!fresh) {
+        ALOGW("ABOX refresh: cannot reopen card 0, keeping original mixer");
+        return;
+    }
+
+    ALOGI("ABOX refresh: controls %u -> %u, mute=%d buffer=%d speech=%d",
+          mixer_get_num_ctls(old), mixer_get_num_ctls(fresh),
+          !!mixer_get_ctl_by_name(fresh, ABOX_MUTE_CONTROL_NAME),
+          !!mixer_get_ctl_by_name(fresh, ABOX_APCALLBUFFTYPE_CONTROL_NAME),
+          !!mixer_get_ctl_by_name(fresh, ABOX_APCALL_SPEECH_PARAM_CONTROL_NAME));
+    if (mixer_get_num_ctls(fresh) < mixer_get_num_ctls(old) ||
+        !mixer_get_ctl_by_name(fresh, ABOX_TICKLE_CONTROL_NAME) ||
+        !mixer_get_ctl_by_name(fresh, JACK_RATE) ||
+        !mixer_get_ctl_by_name(fresh, JACK_WIDTH) ||
+        !has_ap_call_controls(fresh)) {
+        ALOGW("ABOX refresh: incomplete controls, keeping original mixer");
+        mixer_close(fresh);
+        return;
+    }
+
+    aproxy->mixer = fresh;
+    mixer_close(old);
+    ALOGI("ABOX refresh: installed direct mixer");
+}
+
 static bool refresh_playback_route_after_tickle(struct audio_proxy *aproxy)
 {
     struct audio_route *ar;
@@ -3755,6 +3810,7 @@ static bool refresh_playback_route_after_tickle(struct audio_proxy *aproxy)
 
     audio_route_free(aproxy->aroute);
     aproxy->aroute = ar;
+    refresh_abox_mixer_locked(aproxy);
     pthread_rwlock_unlock(&aproxy->mixer_update_lock);
 
     ALOGI("proxy-%s: refreshed audio route after ABOX tickle", __func__);
@@ -3824,6 +3880,11 @@ static bool apply_route_locked(void *proxy, int ausage, int device, int modifier
                 aproxy->active_playback_device == DEVICE_NONE) {
                 aproxy->playback_route_refreshed =
                         refresh_playback_route_after_tickle(aproxy);
+            } else if (is_usage_APCall(routed_ausage) && !is_active_usage_APCall(aproxy)) {
+                /* The first playback may precede firmware registration. */
+                pthread_rwlock_wrlock(&aproxy->mixer_update_lock);
+                refresh_abox_mixer_locked(aproxy);
+                pthread_rwlock_unlock(&aproxy->mixer_update_lock);
             }
 
             /* Do Specific Operation based on Audio Path */
@@ -3960,9 +4021,6 @@ struct jack_pcm {
     bool detached;
     int32_t samples[];
 };
-
-#define JACK_RATE "ABOX UAIF0 rate"
-#define JACK_WIDTH "ABOX UAIF0 width"
 
 static struct jack_pcm *jack_owner;
 
@@ -4342,9 +4400,24 @@ void proxy_set_mixer_value_int(void *proxy, const char *name, int value)
 
     ctrl = mixer_get_ctl_by_name(aproxy->mixer, name);
     if (ctrl) {
-        ret = mixer_ctl_set_value(ctrl, 0, val);
-        if (ret != 0)
-            ALOGE("proxy-%s: failed to set %s", __func__, name);
+        /* The shared HAL also passes mute counts. Never reinterpret an
+         * unsupported duration as a persistent mute on a 0..1 control.
+         */
+        if (!strcmp(name, ABOX_MUTE_CONTROL_NAME) &&
+            (mixer_ctl_get_type(ctrl) != MIXER_CTL_TYPE_INT ||
+             val < mixer_ctl_get_range_min(ctrl) || val > mixer_ctl_get_range_max(ctrl))) {
+            ALOGW("ABOX refresh: skipping unsupported %s=%d (type %s, range %d..%d)",
+                  name, val, mixer_ctl_get_type_string(ctrl),
+                  mixer_ctl_get_range_min(ctrl), mixer_ctl_get_range_max(ctrl));
+        } else {
+            ret = mixer_ctl_set_value(ctrl, 0, val);
+            if (ret != 0)
+                ALOGE("proxy-%s: failed to set %s", __func__, name);
+            else if (!strcmp(name, ABOX_APCALLBUFFTYPE_CONTROL_NAME) ||
+                     !strcmp(name, ABOX_APCALL_SPEECH_PARAM_CONTROL_NAME) ||
+                     !strcmp(name, ABOX_MUTE_CONTROL_NAME))
+                ALOGI("ABOX refresh: applied %s=%d", name, val);
+        }
     } else {
         ALOGE("proxy-%s: cannot find %s Mixer Control", __func__, name);
     }
