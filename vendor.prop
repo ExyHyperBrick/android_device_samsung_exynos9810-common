@@ -1,6 +1,7 @@
 # Copyright (C) 2022-2026 The LineageOS Project
 
 # Audio
+ro.hardware.audio.primary=exynos9810jack
 audio.offload.min.duration.secs=30
 aaudio.mmap_policy=2
 aaudio.mmap_exclusive_policy=2

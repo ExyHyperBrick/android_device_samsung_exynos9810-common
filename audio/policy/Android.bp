@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: Apache-2.0
+
+cc_library_shared {
+    name: "libaudiopolicymanagercustom",
+    defaults: ["latest_android_media_audio_common_types_cpp_shared"],
+    compile_multilib: "first",
+    srcs: ["JackPolicy.cpp"],
+    header_libs: [
+        "libaudiopolicycommon",
+        "libaudiopolicyengine_interface_headers",
+        "libaudiopolicymanager_interface_headers",
+    ],
+    shared_libs: [
+        "audioclient-types-aidl-cpp",
+        "audiopolicy-aidl-cpp",
+        "framework-permission-aidl-cpp",
+        "libaudioclient_aidl_conversion",
+        "libaudiofoundation",
+        "libaudiopolicy",
+        "libaudiopolicycomponents",
+        "libaudiopolicymanagerdefault",
+        "libbinder",
+        "libcutils",
+        "liblog",
+        "libmedia_helper",
+        "libutils",
+    ],
+    cflags: [
+        "-Wall",
+        "-Werror",
+    ],
+}

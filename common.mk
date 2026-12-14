@@ -25,7 +25,9 @@ PRODUCT_SOONG_NAMESPACES += \
 
 # Audio
 PRODUCT_PACKAGES += \
-    audio.primary.universal9810
+    audio.primary.universal9810 \
+    audio.primary.exynos9810jack \
+    libaudiopolicymanagercustom
 
 # Audio
 PRODUCT_PACKAGES += \
