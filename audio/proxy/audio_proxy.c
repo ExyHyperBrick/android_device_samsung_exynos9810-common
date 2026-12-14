@@ -1724,24 +1724,20 @@ static int get_snd_codec_id(audio_format_t format)
     return id;
 }
 
-static void save_written_frames(struct audio_proxy_stream *apstream, int bytes)
+static int consume_pcm_buffer(struct audio_proxy_stream *apstream, int bytes, bool skipped)
 {
-    apstream->frames += bytes / (apstream->pcmconfig.channels *
-                audio_bytes_per_sample(audio_format_from_pcm_format(apstream->pcmconfig.format)));
+    const struct pcm_config *config = &apstream->pcmconfig;
+    const size_t frame_size = config->channels * audio_bytes_per_sample(
+            audio_format_from_pcm_format_no_fatal(config->format));
+    if (bytes < 0 || !frame_size || !config->rate)
+        return -EINVAL;
 
-    ALOGVV("%s-%s: written = %u frames", stream_table[apstream->stream_type], __func__,
-                                         (unsigned int)apstream->frames);
-    return ;
-}
-
-static void skip_pcm_processing(struct audio_proxy_stream *apstream, int bytes)
-{
-    unsigned int frames = 0;
-
-    frames = bytes / (apstream->pcmconfig.channels *
-             audio_bytes_per_sample(audio_format_from_pcm_format(apstream->pcmconfig.format)));
-    usleep(frames * 1000000 / proxy_get_actual_sampling_rate(apstream));
-    return ;
+    const unsigned int frames = bytes / frame_size;
+    // Without a blocking PCM write, pace the buffer we report as consumed.
+    if (skipped && frames)
+        usleep(frames * 1000000ULL / config->rate);
+    apstream->frames += frames;
+    return bytes;
 }
 
 static void update_capture_pcmconfig(struct audio_proxy_stream *apstream)
@@ -2579,11 +2575,10 @@ int proxy_write_playback_buffer(void *proxy_stream, void* buffer, int bytes)
     /* Skip other sounds except AUX Digital Stream when AUX_DIGITAL is connected */
     if (apstream->stream_type != ASTREAM_PLAYBACK_AUX_DIGITAL &&
         getInstance()->active_playback_device == DEVICE_AUX_DIGITAL) {
-        skip_pcm_processing(apstream, wrote);
-        wrote = bytes;
-        save_written_frames(apstream, wrote);
-        return wrote;
-     }
+        if (apstream->stream_type == ASTREAM_PLAYBACK_COMPR_OFFLOAD)
+            return -ENODEV;
+        return consume_pcm_buffer(apstream, bytes, true);
+    }
 
     if (apstream->stream_type == ASTREAM_PLAYBACK_COMPR_OFFLOAD) {
         if (apstream->compress) {
@@ -2609,10 +2604,8 @@ int proxy_write_playback_buffer(void *proxy_stream, void* buffer, int bytes)
             } else {
                 ALOGE("%s-%s: failed to write to PCM Device with %s",
                       stream_table[apstream->stream_type], __func__, pcm_get_error(apstream->pcm));
-                skip_pcm_processing(apstream, wrote);
             }
-            wrote = bytes;
-            save_written_frames(apstream, wrote);
+            wrote = consume_pcm_buffer(apstream, bytes, ret != 0);
         }
     }
 
