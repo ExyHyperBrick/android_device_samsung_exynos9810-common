@@ -1825,16 +1825,19 @@ static int get_next_buffer(struct resampler_buffer_provider *buffer_provider,
     if (apstream->pcm) {
         if (apstream->read_buf_frames == 0) {
             unsigned int size_in_bytes = pcm_frames_to_bytes(apstream->pcm, apstream->pcmconfig.period_size);
+            int16_t *read_buf = apstream->actual_read_buf;
             if (apstream->actual_read_buf_size < size_in_bytes) {
-                apstream->actual_read_buf_size = size_in_bytes;
-                apstream->actual_read_buf = (int16_t *) realloc(apstream->actual_read_buf, size_in_bytes);
-                if (apstream->actual_read_buf != NULL)
+                read_buf = realloc(read_buf, size_in_bytes);
+                if (read_buf != NULL) {
+                    apstream->actual_read_buf = read_buf;
+                    apstream->actual_read_buf_size = size_in_bytes;
                     ALOGI("%s-%s: alloc actual read buffer with %u bytes",
                            stream_table[apstream->stream_type], __func__, size_in_bytes);
+                }
             }
 
-            if (apstream->actual_read_buf != NULL) {
-                apstream->actual_read_status = pcm_read(apstream->pcm, (void*)apstream->actual_read_buf, size_in_bytes);
+            if (read_buf != NULL) {
+                apstream->actual_read_status = pcm_read(apstream->pcm, read_buf, size_in_bytes);
                 if (apstream->actual_read_status != 0) {
                     ALOGE("%s-%s:  pcm_read error (%s)", stream_table[apstream->stream_type], __func__,
                                                          pcm_get_error(apstream->pcm));
@@ -1955,11 +1958,17 @@ static int read_and_process_frames(struct audio_proxy_stream *apstream, void* bu
 
     /* Prepare Channel Conversion Input Buffer */
     if (apstream->need_monoconversion && (num_device_channels != num_req_channels)) {
-        int src_buffer_size = frames_num * num_device_channels * bytes_per_sample;
+        int src_buffer_size;
+        if (__builtin_mul_overflow(frames_num, num_device_channels * bytes_per_sample,
+                                   &src_buffer_size))
+            return -EOVERFLOW;
 
         if (apstream->proc_buf_size < src_buffer_size) {
+            void *resized = realloc(apstream->proc_buf_out, src_buffer_size);
+            if (!resized)
+                return -ENOMEM;
+            apstream->proc_buf_out = resized;
             apstream->proc_buf_size = src_buffer_size;
-            apstream->proc_buf_out = realloc(apstream->proc_buf_out, src_buffer_size);
             ALOGI("%s-%s: alloc resampled read buffer with %d bytes",
                       stream_table[apstream->stream_type], __func__, src_buffer_size);
         }
@@ -1993,6 +2002,10 @@ static void check_conversion(struct audio_proxy_stream *apstream)
 {
     int request_cc = audio_channel_count_from_in_mask(apstream->requested_channel_mask);
 
+    /* Keep the stream's scratch storage, but discard samples from the old PCM period. */
+    apstream->read_buf_frames = 0;
+    apstream->actual_read_status = 0;
+
     // Check Mono Conversion is needed or not
     if (request_cc == 1 && apstream->pcmconfig.channels == 2) {
         // Only support Stereo to Mono Conversion
@@ -2023,10 +2036,6 @@ static void check_conversion(struct audio_proxy_stream *apstream)
             apstream->need_resampling = true;
             ALOGD("%s-%s: needs re-sampling to %u Hz from %u Hz", stream_table[apstream->stream_type], __func__,
                   apstream->requested_sample_rate, apstream->pcmconfig.rate);
-
-            apstream->actual_read_buf = NULL;
-            apstream->actual_read_buf_size = 0;
-            apstream->read_buf_frames = 0;
 
             apstream->resampler->reset(apstream->resampler);
         }
@@ -3101,6 +3110,10 @@ int proxy_close_capture_stream(void *proxy_stream)
         apstream->pcm = NULL;
 
         apstream->cpcall_rec_skipcnt = 0;
+        apstream->read_buf_frames = 0;
+        apstream->actual_read_status = 0;
+        if (apstream->resampler)
+            apstream->resampler->reset(apstream->resampler);
     }
     ALOGI("%s-%s: closed PCM Device", stream_table[apstream->stream_type], __func__);
 
