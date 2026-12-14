@@ -48,13 +48,6 @@ service mfgloader /system/vendor/bin/hw/mfgloader
     disabled
     oneshot
 
-service macloader /system/vendor/bin/hw/macloader
-    class main
-    user wifi
-    group wifi inet net_raw net_admin
-    capabilities NET_ADMIN NET_RAW SYS_MODULE
-    oneshot
-
 service wlandutservice /system/bin/wlandutservice
     class main
     user system

@@ -77,6 +77,18 @@ blob_fixups: blob_fixups_user_type = {
         .add_needed('libSamsungCameraLegacyCameraUtils.so')
         .replace_needed('libnativehelper.so', 'libnativehelper_compat_libc++.so'),
 
+    'vendor/etc/init/init.gps.rc': blob_fixup()
+        .regex_replace(r'(?m)^service gllogd /vendor/bin/hw/gllogd\n(?:[ \t].*\n?)*', ''),
+    'vendor/etc/init/wifi_brcm.rc': blob_fixup()
+        .regex_replace(
+            r'(?m)^on early-init\n[ \t]+exec .* /vendor/bin/modprobe .* dhd\.ko\n\n',
+            '',
+        )
+        .regex_replace(
+            r'\non property:vold\.decrypt=trigger_restart_framework\n'
+            r'exec - wifi wifi -- /vendor/bin/hw/macloader\n?',
+            '',
+        ),
     'vendor/etc/media_profiles_V1_0.xml': blob_fixup()
         .regex_replace(
             r'(<!ATTLIST EncoderProfile quality \()(?![^)]*\bqhd\b)',

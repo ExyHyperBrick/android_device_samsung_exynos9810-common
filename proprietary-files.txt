@@ -217,7 +217,7 @@ vendor/etc/init/vendor.samsung.hardware.security.widevine.keyprovisioning@1.0-se
 vendor/lib64/vendor.samsung.hardware.security.widevine.keyprovisioning@1.0.so
 
 # Wi-Fi - N770FXXU8GVF2
-vendor/etc/init/wifi_brcm.rc|7e10bdb418353a269ae966ccc43b8444e2fd97e6
+vendor/etc/init/wifi_brcm.rc|7e10bdb418353a269ae966ccc43b8444e2fd97e6|9bd2dc2b673b9b52d2d22e5b0d747a1652faf616
 vendor/firmware/bcm4361B2_murata.hcd|098ac8ad27bd48428f8a08d4d2baa8c9ef40b5b9
 vendor/firmware/bcm4361B2_semco.hcd|830e22f9f7940e8617d08b8a935d9a1aed5ccde4
 vendor/firmware/bcmdhd_clm.blob|f12265f1e0c28d24db314b4cd9847f0d1b2685bc
